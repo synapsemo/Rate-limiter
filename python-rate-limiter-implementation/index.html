@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rate Limiter Simulator – 100 tokens/min</title>
+<script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"></script>
+</head>
+<body class="bg-slate-900 text-slate-100 min-h-screen">
+<div class="max-w-4xl mx-auto p-6">
+  <h1 class="text-3xl font-bold">Token Bucket Rate Limiter</h1>
+  <p class="text-slate-400 mt-1">Interactive simulator of the Python implementation. Capacity 100, refill 100 tokens / 60 s.</p>
+
+  <div class="mt-6 flex flex-wrap items-center gap-3 bg-slate-800 rounded-xl p-4">
+    <label class="text-sm text-slate-300">Scope</label>
+    <select id="scope" class="bg-slate-700 rounded px-3 py-2">
+      <option value="global">Global (shared bucket)</option>
+      <option value="user" selected>Per user</option>
+      <option value="both">Both</option>
+    </select>
+    <label class="text-sm text-slate-300 ml-2">Limit / min</label>
+    <input id="limit" type="number" min="1" value="100" class="bg-slate-700 rounded px-3 py-2 w-24">
+    <label class="text-sm text-slate-300 ml-2">Global limit (both mode)</label>
+    <input id="glimit" type="number" min="1" value="150" class="bg-slate-700 rounded px-3 py-2 w-24">
+    <button id="reset" class="ml-auto bg-slate-600 hover:bg-slate-500 rounded px-4 py-2">Reset</button>
+  </div>
+
+  <div id="explain" class="mt-4 text-sm text-slate-300 bg-slate-800/60 rounded-xl p-4"></div>
+
+  <div id="buckets" class="mt-6 grid gap-4 md:grid-cols-3"></div>
+
+  <div class="mt-6 bg-slate-800 rounded-xl p-4">
+    <div class="flex items-center justify-between mb-2">
+      <h2 class="font-semibold">Global bucket</h2>
+      <span id="gtext" class="text-sm text-slate-400"></span>
+    </div>
+    <div class="h-3 bg-slate-700 rounded-full overflow-hidden"><div id="gbar" class="h-full bg-sky-500"></div></div>
+  </div>
+
+  <div class="mt-6 bg-slate-800 rounded-xl p-4">
+    <h2 class="font-semibold mb-2">Log</h2>
+    <div id="log" class="h-48 overflow-auto font-mono text-xs space-y-1"></div>
+  </div>
+</div>
+
+<script>
+class TokenBucket {
+  constructor(capacity, period = 60) {
+    this.capacity = capacity; this.rate = capacity / period;
+    this.tokens = capacity; this.last = performance.now() / 1000;
+  }
+  refill() {
+    const now = performance.now() / 1000;
+    this.tokens = Math.min(this.capacity, this.tokens + (now - this.last) * this.rate);
+    this.last = now;
+  }
+  tryConsume(cost = 1) {
+    this.refill();
+    if (this.tokens >= cost) { this.tokens -= cost; return { allowed: true, retry: 0 }; }
+    return { allowed: false, retry: (cost - this.tokens) / this.rate };
+  }
+  refund(c = 1) { this.tokens = Math.min(this.capacity, this.tokens + c); }
+  peek() { this.refill(); return this.tokens; }
+}
+
+const USERS = ['alice', 'bob', 'carol'];
+const $ = id => document.getElementById(id);
+let userBuckets, globalBucket;
+
+const explanations = {
+  global: 'One shared bucket: every user draws from the same tokens. A noisy user can starve the others.',
+  user: 'Each user has an independent bucket. Alice running out does not affect Bob.',
+  both: 'A request must pass the user bucket AND the global bucket. If global rejects, the user token is refunded.'
+};
+
+function setup() {
+  const lim = Math.max(1, +$('limit').value || 100);
+  const glim = Math.max(1, +$('glimit').value || 100);
+  const scope = $('scope').value;
+  globalBucket = new TokenBucket(scope === 'both' ? glim : lim);
+  userBuckets = Object.fromEntries(USERS.map(u => [u, new TokenBucket(lim)]));
+  $('explain').textContent = explanations[scope];
+  $('glimit').disabled = scope !== 'both';
+  $('log').innerHTML = '';
+  renderCards();
+}
+
+function renderCards() {
+  $('buckets').innerHTML = USERS.map(u => `
+    <div class="bg-slate-800 rounded-xl p-4">
+      <div class="flex justify-between items-center">
+        <h3 class="font-semibold capitalize">${u}</h3>
+        <span id="t-${u}" class="text-xs text-slate-400"></span>
+      </div>
+      <div class="h-3 bg-slate-700 rounded-full overflow-hidden mt-2"><div id="b-${u}" class="h-full bg-emerald-500"></div></div>
+      <div class="mt-3 flex gap-2">
+        <button data-u="${u}" data-n="1" class="send flex-1 bg-emerald-600 hover:bg-emerald-500 rounded px-3 py-2 text-sm">Send 1</button>
+        <button data-u="${u}" data-n="20" class="send flex-1 bg-indigo-600 hover:bg-indigo-500 rounded px-3 py-2 text-sm">Burst 20</button>
+      </div>
+    </div>`).join('');
+  document.querySelectorAll('.send').forEach(b => b.onclick = () => {
+    for (let i = 0; i < +b.dataset.n; i++) request(b.dataset.u, +b.dataset.n === 1);
+    if (+b.dataset.n > 1) summarizeBurst(b.dataset.u);
+  });
+}
+
+let burstAllowed = 0, burstDenied = 0;
+function request(user, logIt = true) {
+  const scope = $('scope').value;
+  let res, by = scope === 'global' ? 'global' : 'user';
+  if (scope === 'global') res = globalBucket.tryConsume();
+  else {
+    res = userBuckets[user].tryConsume();
+    if (scope === 'both' && res.allowed) {
+      const g = globalBucket.tryConsume();
+      if (!g.allowed) { userBuckets[user].refund(); res = g; by = 'global'; }
+    }
+  }
+  if (logIt) log(user, res, by);
+  res.allowed ? burstAllowed++ : burstDenied++;
+}
+function summarizeBurst(user) {
+  const line = document.createElement('div');
+  line.className = 'text-slate-300';
+  line.textContent = `${user}: burst of 20 → ${burstAllowed} allowed, ${burstDenied} denied`;
+  $('log').prepend(line);
+  burstAllowed = burstDenied = 0;
+}
+function log(user, res, by) {
+  const d = document.createElement('div');
+  d.className = res.allowed ? 'text-emerald-400' : 'text-rose-400';
+  d.textContent = res.allowed ? `${user}: ALLOWED` : `${user}: 429 DENIED by ${by} bucket – retry in ${res.retry.toFixed(1)}s`;
+  $('log').prepend(d);
+  burstAllowed = burstDenied = 0;
+}
+
+function frame() {
+  const scope = $('scope').value;
+  USERS.forEach(u => {
+    const b = userBuckets[u], t = b.peek();
+    $('b-' + u).style.width = (t / b.capacity * 100) + '%';
+    $('t-' + u).textContent = scope === 'global' ? 'uses global' : `${t.toFixed(1)} / ${b.capacity}`;
+    $('b-' + u).parentElement.style.opacity = scope === 'global' ? .3 : 1;
+  });
+  const g = globalBucket.peek();
+  $('gbar').style.width = (g / globalBucket.capacity * 100) + '%';
+  $('gtext').textContent = scope === 'user' ? 'not used in per-user mode' : `${g.toFixed(1)} / ${globalBucket.capacity}`;
+  $('gbar').parentElement.style.opacity = scope === 'user' ? .3 : 1;
+  requestAnimationFrame(frame);
+}
+
+['scope', 'limit', 'glimit', 'reset'].forEach(id => $(id).addEventListener(id === 'reset' ? 'click' : 'change', setup));
+setup();
+frame();
+</script>
+</body>
+</html>
